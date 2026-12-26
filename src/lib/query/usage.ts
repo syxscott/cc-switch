@@ -164,9 +164,14 @@ export const usageKeys = {
     [...usageKeys.all, "limits", providerId, appType] as const,
   script: (providerId: string, appType: string) =>
     [...usageKeys.all, providerId, appType] as const,
-  /** 年度报告：按年份缓存，面板关掉再开不必重查 */
-  yearInReview: (year: number) =>
-    [...usageKeys.all, "year-in-review", year] as const,
+  /**
+   * 年度报告：按年份缓存，面板关掉再开不必重查。
+   *
+   * 刻意不挂在 `usageKeys.all` 下面：用量页每 30 秒的实时失效
+   * （`usage-log-recorded`）会失效整个 usage 命名空间，年度报告是整年的重查询，
+   * 跟着一起失效会让面板每次打开都重扫一遍。
+   */
+  yearInReview: (year: number) => ["usage-year-in-review", year] as const,
 };
 
 /** 把 UI 侧的 "all" 哨兵归一成 undefined（后端语义：不过滤）。 */

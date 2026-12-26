@@ -82,24 +82,32 @@ pub async fn save_usage_image<R: tauri::Runtime>(
     if bytes.is_empty() {
         return Err(AppError::InvalidInput("分享图内容为空".to_string()));
     }
-    let dialog = app.dialog();
-    let Some(path) = dialog
-        .file()
-        .add_filter("PNG", &["png"])
-        .set_file_name(&defaultName)
-        .blocking_save_file()
-    else {
-        return Ok(None);
-    };
-    // 用户选的是普通路径；对话框也可能返回 file:// URL，统一转成 PathBuf
-    let path = path
-        .into_path()
-        .map_err(|e| AppError::InvalidInput(format!("保存路径无效: {e}")))?;
-    std::fs::write(&path, &bytes).map_err(|source| AppError::Io {
-        path: path.display().to_string(),
-        source,
-    })?;
-    Ok(Some(path.display().to_string()))
+    // 保存对话框和写盘都是阻塞调用：丢到阻塞线程池里，别占着 async 运行时
+    // （同 export_session_markdown 的做法）。
+    let saved =
+        tauri::async_runtime::spawn_blocking(move || -> Result<Option<String>, AppError> {
+            let dialog = app.dialog();
+            let Some(path) = dialog
+                .file()
+                .add_filter("PNG", &["png"])
+                .set_file_name(&defaultName)
+                .blocking_save_file()
+            else {
+                return Ok(None);
+            };
+            // 用户选的是普通路径；对话框也可能返回 file:// URL，统一转成 PathBuf
+            let path = path
+                .into_path()
+                .map_err(|e| AppError::InvalidInput(format!("保存路径无效: {e}")))?;
+            std::fs::write(&path, &bytes).map_err(|source| AppError::Io {
+                path: path.display().to_string(),
+                source,
+            })?;
+            Ok(Some(path.display().to_string()))
+        })
+        .await
+        .map_err(|e| AppError::InvalidInput(format!("保存分享图失败: {e}")))?;
+    saved
 }
 
 /// 获取按 app_type 拆分的使用量汇总

@@ -16,10 +16,11 @@
 use crate::database::{lock_conn, Database};
 use crate::error::AppError;
 use crate::services::sql_helpers::fresh_input_sql;
-use crate::services::usage_stats::{effective_usage_log_filter, folded_app_type_sql};
+use crate::services::usage_stats::{effective_usage_log_filter_for_range, folded_app_type_sql};
 use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use rusqlite::params;
 use serde::Serialize;
+use std::collections::BTreeMap;
 
 /// 一年里四类 token 的合计。输入已按缓存语义归一（不含缓存读 / 写）。
 #[derive(Debug, Clone, Default, Serialize)]
@@ -157,12 +158,139 @@ type NamedRow = (String, i64, i64, i64, i64, i64, f64);
 /// 一行小时聚合：`hour, requests, input, output, cache_read, cache_creation`。
 type HourRow = (String, i64, i64, i64, i64, i64);
 
+/// 一行 `GROUP BY d, a, m` 的结果：
+/// `date, app, model, req, succ, inp, out, cr, cc, cost`。
+type GroupedRow = (String, String, String, i64, i64, i64, i64, i64, i64, f64);
+
+/// 日 / 模型 / harness 三个维度共用的累加器。
+#[derive(Debug, Default, Clone, Copy)]
+struct Agg {
+    requests: i64,
+    success: i64,
+    input: i64,
+    output: i64,
+    cache_read: i64,
+    cache_creation: i64,
+    cost: f64,
+}
+
+impl Agg {
+    fn add(&mut self, row: &GroupedRow) {
+        self.requests += row.3;
+        self.success += row.4;
+        self.input += row.5;
+        self.output += row.6;
+        self.cache_read += row.7;
+        self.cache_creation += row.8;
+        self.cost += row.9;
+    }
+}
+
+/// 把一次 `GROUP BY d, a, m` 的结果折成日 / 模型 / harness 三个维度的聚合。
+///
+/// 模型与 harness 按 token 降序（token 相同时按名字排，保证多次打开结果稳定），
+/// 和原来 SQL 里的 `ORDER BY SUM(...) DESC` 一致；日按日期升序。
+fn fold_grouped(rows: Vec<GroupedRow>) -> (Vec<DailyRow>, Vec<NamedRow>, Vec<NamedRow>) {
+    let mut daily: BTreeMap<String, Agg> = BTreeMap::new();
+    let mut models: BTreeMap<String, Agg> = BTreeMap::new();
+    let mut harness: BTreeMap<String, Agg> = BTreeMap::new();
+
+    for row in rows {
+        daily.entry(row.0.clone()).or_default().add(&row);
+        models.entry(row.2.clone()).or_default().add(&row);
+        harness.entry(row.1.clone()).or_default().add(&row);
+    }
+
+    let daily_rows: Vec<DailyRow> = daily
+        .into_iter()
+        .map(|(date, agg)| {
+            (
+                date,
+                agg.requests,
+                agg.success,
+                agg.input,
+                agg.output,
+                agg.cache_read,
+                agg.cache_creation,
+                agg.cost,
+            )
+        })
+        .collect();
+
+    let named = |map: BTreeMap<String, Agg>| {
+        let mut rows: Vec<NamedRow> = map
+            .into_iter()
+            .map(|(name, agg)| {
+                (
+                    name,
+                    agg.requests,
+                    agg.input,
+                    agg.output,
+                    agg.cache_read,
+                    agg.cache_creation,
+                    agg.cost,
+                )
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            let tokens_of = |row: &NamedRow| row.2 + row.3 + row.4 + row.5;
+            tokens_of(b).cmp(&tokens_of(a)).then_with(|| a.0.cmp(&b.0))
+        });
+        rows
+    };
+
+    (daily_rows, named(models), named(harness))
+}
+
+/// 某一年的合计（只取总量，不建每日 / 模型明细）。
+fn year_totals(
+    conn: &rusqlite::Connection,
+    daily_union: &str,
+    bounds: &(i64, i64, String, String),
+) -> Result<YearTotals, AppError> {
+    let (start_ts, end_ts, start, end) = bounds;
+    let sql = format!(
+        "{daily_union}
+         SELECT SUM(req), SUM(succ), SUM(inp), SUM(out), SUM(cr), SUM(cc), SUM(cost)
+         FROM daily"
+    );
+    let row = conn.query_row(&sql, params![start, end, start_ts, end_ts], |row| {
+        Ok((
+            row.get::<_, Option<i64>>(0)?,
+            row.get::<_, Option<i64>>(1)?,
+            row.get::<_, Option<i64>>(2)?,
+            row.get::<_, Option<i64>>(3)?,
+            row.get::<_, Option<i64>>(4)?,
+            row.get::<_, Option<i64>>(5)?,
+            row.get::<_, Option<f64>>(6)?,
+        ))
+    })?;
+    let (requests, success, input, output, cache_read, cache_creation, cost) = row;
+    let input = input.unwrap_or(0);
+    let output = output.unwrap_or(0);
+    let cache_read = cache_read.unwrap_or(0);
+    let cache_creation = cache_creation.unwrap_or(0);
+    Ok(YearTotals {
+        requests: requests.unwrap_or(0),
+        success: success.unwrap_or(0),
+        input_tokens: input,
+        output_tokens: output,
+        cache_read_tokens: cache_read,
+        cache_creation_tokens: cache_creation,
+        total_tokens: input + output + cache_read + cache_creation,
+        cost_usd: cost.unwrap_or(0.0),
+    })
+}
+
 /// 明细 + 日汇总的 UNION，列名统一成 `d/a/m/req/succ/inp/out/cr/cc/cost`。
 ///
 /// 参数：`?1` 起始日期、`?2` 结束日期、`?3` 起始时间戳、`?4` 结束时间戳。
-fn daily_union_sql() -> String {
+///
+/// 去重条件由调用方算好传进来（见 `effective_usage_log_filter_for_range`）：
+/// 一次打开里日 / 模型 / harness / 小时 / 上一年五个查询共用同一个条件，
+/// 不重复做窗口内的日志计数。
+fn daily_union_sql(dedup: &str) -> String {
     let fresh_input = fresh_input_sql("l");
-    let dedup = effective_usage_log_filter("l");
     // 展示口径：`claude-desktop` 折叠进 `claude`，和用量页其它查询一致
     // （见 `folded_app_type_sql`）。不折叠的话年度报告会多出一个原始 slug 的
     // harness 行，和用量页的 harness 数对不上。
@@ -170,7 +298,8 @@ fn daily_union_sql() -> String {
     let log_app = folded_app_type_sql("l.app_type");
     format!(
         "WITH daily AS (
-            SELECT date AS d, {daily_app} AS a, model AS m,
+            SELECT date AS d, {daily_app} AS a,
+                   COALESCE(NULLIF(TRIM(model), ''), 'unknown') AS m,
                    request_count AS req, success_count AS succ,
                    input_tokens AS inp, output_tokens AS out,
                    cache_read_tokens AS cr, cache_creation_tokens AS cc,
@@ -180,7 +309,7 @@ fn daily_union_sql() -> String {
             UNION ALL
             SELECT date(datetime(l.created_at, 'unixepoch', 'localtime')) AS d,
                    {log_app} AS a,
-                   COALESCE(l.model, 'unknown') AS m,
+                   COALESCE(NULLIF(TRIM(l.model), ''), 'unknown') AS m,
                    1 AS req,
                    CASE WHEN l.status_code >= 200 AND l.status_code < 300 THEN 1 ELSE 0 END AS succ,
                    {fresh_input} AS inp,
@@ -280,15 +409,33 @@ impl Database {
         }
         let conn = lock_conn!(self.conn);
         let (start_ts, end_ts, start_date, end_date) = year_bounds(year)?;
-        let union = daily_union_sql();
+        let previous_bounds = if year > 2000 {
+            Some(year_bounds(year - 1)?)
+        } else {
+            None
+        };
 
-        let daily_sql = format!(
+        // 去重条件只算一次：日 / 模型 / harness 的合并查询、小时查询、上一年查询共用。
+        // 扫描窗口取两年并集，同一个条件对三个查询都成立——range 版本只是按窗口里
+        // 日志的构成挑便宜写法，语义和 `effective_usage_log_filter` 一致。
+        let scan_start_ts = previous_bounds
+            .as_ref()
+            .map(|bounds| bounds.0)
+            .unwrap_or(start_ts);
+        let dedup =
+            effective_usage_log_filter_for_range(&conn, "l", Some(scan_start_ts), Some(end_ts))?;
+        let union = daily_union_sql(&dedup);
+
+        // 日 / 模型 / harness 三个维度合成一次 `GROUP BY d, a, m`，在内存里折叠。
+        // 原来每个维度各扫一遍范围，一次打开要扫三次；合并后只扫一次。
+        let grouped_sql = format!(
             "{union}
-             SELECT d, SUM(req), SUM(succ), SUM(inp), SUM(out), SUM(cr), SUM(cc), COALESCE(SUM(cost), 0)
-             FROM daily GROUP BY d ORDER BY d"
+             SELECT d, a, m, SUM(req), SUM(succ), SUM(inp), SUM(out), SUM(cr), SUM(cc),
+                    COALESCE(SUM(cost), 0)
+             FROM daily GROUP BY d, a, m"
         );
-        let mut daily_stmt = conn.prepare(&daily_sql)?;
-        let daily: Vec<DailyRow> = daily_stmt
+        let mut grouped_stmt = conn.prepare(&grouped_sql)?;
+        let grouped: Vec<GroupedRow> = grouped_stmt
             .query_map(params![start_date, end_date, start_ts, end_ts], |row| {
                 Ok((
                     row.get(0)?,
@@ -298,53 +445,14 @@ impl Database {
                     row.get(4)?,
                     row.get(5)?,
                     row.get(6)?,
-                    row.get::<_, f64>(7)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get::<_, f64>(9)?,
                 ))
             })?
             .collect::<Result<_, _>>()?;
-        drop(daily_stmt);
-
-        let model_sql = format!(
-            "{union}
-             SELECT m, SUM(req), SUM(inp), SUM(out), SUM(cr), SUM(cc), SUM(cost)
-             FROM daily GROUP BY m ORDER BY SUM(inp + out + cr + cc) DESC"
-        );
-        let mut model_stmt = conn.prepare(&model_sql)?;
-        let models: Vec<NamedRow> = model_stmt
-            .query_map(params![start_date, end_date, start_ts, end_ts], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get::<_, f64>(6)?,
-                ))
-            })?
-            .collect::<Result<_, _>>()?;
-        drop(model_stmt);
-
-        let harness_sql = format!(
-            "{union}
-             SELECT a, SUM(req), SUM(inp), SUM(out), SUM(cr), SUM(cc), SUM(cost)
-             FROM daily GROUP BY a ORDER BY SUM(inp + out + cr + cc) DESC"
-        );
-        let mut harness_stmt = conn.prepare(&harness_sql)?;
-        let harness_rows: Vec<NamedRow> = harness_stmt
-            .query_map(params![start_date, end_date, start_ts, end_ts], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get::<_, f64>(6)?,
-                ))
-            })?
-            .collect::<Result<_, _>>()?;
-        drop(harness_stmt);
+        drop(grouped_stmt);
+        let (daily, models, harness_rows) = fold_grouped(grouped);
 
         // 小时：只有明细才有小时粒度，日汇总表没有。所以这里只查 `proxy_request_logs`，
         // 拿到的是「还留在明细表里的那些行」——保留窗口通常 30 天，但不是全年。
@@ -363,8 +471,7 @@ impl Database {
                AND {dedup}
              GROUP BY hour
              ORDER BY hour",
-            fresh = fresh_input_sql("l"),
-            dedup = effective_usage_log_filter("l")
+            fresh = fresh_input_sql("l")
         );
         let mut hourly_stmt = conn.prepare(&hourly_sql)?;
         let hourly: Vec<HourRow> = hourly_stmt
@@ -381,51 +488,18 @@ impl Database {
             .collect::<Result<_, _>>()?;
         drop(hourly_stmt);
 
-        // 上一年：只取合计，用于「比去年多 / 少」。
-        let previous_year = if year > 2000 {
-            let (prev_start_ts, prev_end_ts, prev_start, prev_end) = year_bounds(year - 1)?;
-            let sql = format!(
-                "{union}
-                 SELECT SUM(req), SUM(succ), SUM(inp), SUM(out), SUM(cr), SUM(cc), SUM(cost)
-                 FROM daily"
-            );
-            let row = conn.query_row(
-                &sql,
-                params![prev_start, prev_end, prev_start_ts, prev_end_ts],
-                |row| {
-                    Ok((
-                        row.get::<_, Option<i64>>(0)?,
-                        row.get::<_, Option<i64>>(1)?,
-                        row.get::<_, Option<i64>>(2)?,
-                        row.get::<_, Option<i64>>(3)?,
-                        row.get::<_, Option<i64>>(4)?,
-                        row.get::<_, Option<i64>>(5)?,
-                        row.get::<_, Option<f64>>(6)?,
-                    ))
-                },
-            )?;
-            let (requests, success, input, output, cache_read, cache_creation, cost) = row;
-            let requests = requests.unwrap_or(0);
-            if requests == 0 {
-                None
-            } else {
-                let input = input.unwrap_or(0);
-                let output = output.unwrap_or(0);
-                let cache_read = cache_read.unwrap_or(0);
-                let cache_creation = cache_creation.unwrap_or(0);
-                Some(YearTotals {
-                    requests,
-                    success: success.unwrap_or(0),
-                    input_tokens: input,
-                    output_tokens: output,
-                    cache_read_tokens: cache_read,
-                    cache_creation_tokens: cache_creation,
-                    total_tokens: input + output + cache_read + cache_creation,
-                    cost_usd: cost.unwrap_or(0.0),
-                })
+        // 上一年：只取合计，用于「比去年多 / 少」。复用同一份去重条件，
+        // 不再为它单独做一次窗口计数。
+        let previous_year = match previous_bounds {
+            Some(bounds) => {
+                let totals = year_totals(&conn, &union, &bounds)?;
+                if totals.requests == 0 {
+                    None
+                } else {
+                    Some(totals)
+                }
             }
-        } else {
-            None
+            None => None,
         };
 
         Ok(build_report(
@@ -491,20 +565,30 @@ fn build_report(
         .filter_map(|day| NaiveDate::parse_from_str(&day.date, "%Y-%m-%d").ok())
         .collect();
     let (longest, longest_start, longest_end) = longest_streak(&dates);
-    let current_streak = dates
-        .iter()
-        .rev()
-        .take_while({
-            let mut expected = dates.last().copied();
-            move |date| {
-                let matches = expected == Some(**date);
-                if matches {
-                    expected = date.checked_sub_signed(chrono::Duration::days(1));
+    // 「当前连续」只在看的是当年、且最后一次活跃是今天或昨天时才有意义。
+    // 断更数月、或者翻往年的报告时，最后一段连续只是历史，不是「当前」。
+    let today = Local::now().date_naive();
+    let yesterday = today.checked_sub_signed(chrono::Duration::days(1));
+    let streak_is_current = year == today.year()
+        && matches!(dates.last(), Some(last) if *last == today || Some(*last) == yesterday);
+    let current_streak = if streak_is_current {
+        dates
+            .iter()
+            .rev()
+            .take_while({
+                let mut expected = dates.last().copied();
+                move |date| {
+                    let matches = expected == Some(**date);
+                    if matches {
+                        expected = date.checked_sub_signed(chrono::Duration::days(1));
+                    }
+                    matches
                 }
-                matches
-            }
-        })
-        .count() as i64;
+            })
+            .count() as i64
+    } else {
+        0
+    };
 
     let mut top_models: Vec<YearModel> = Vec::new();
     let mut unknown_model = YearModel {
@@ -826,6 +910,67 @@ mod tests {
         assert_eq!(report.top_models.len(), 1);
         assert_eq!(report.top_models[0].model, "MiniMax-M3");
         assert_eq!(report.model_count, 1);
+        Ok(())
+    }
+
+    /// 某个日期上午 9 点的时间戳。
+    fn ts_on(date: NaiveDate) -> i64 {
+        Local
+            .with_ymd_and_hms(date.year(), date.month(), date.day(), 9, 0, 0)
+            .earliest()
+            .unwrap()
+            .timestamp()
+    }
+
+    /// 断更几个月（或翻往年报告）时，「当前连续」不该还显示最后那段连续天数。
+    #[test]
+    fn year_in_review_zero_current_streak_when_last_activity_is_old() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let today = Local::now().date_naive();
+        let march_first = NaiveDate::from_ymd_opt(today.year(), 3, 1).unwrap();
+        {
+            let conn = lock_conn!(db.conn);
+            for offset in 0..3 {
+                let date = march_first + chrono::Duration::days(offset);
+                insert_log(
+                    &conn,
+                    &format!("old-{offset}"),
+                    "mcode",
+                    "MiniMax-M3",
+                    10,
+                    0,
+                    0,
+                    ts_on(date),
+                )?;
+            }
+        }
+        let report = db.get_year_in_review(today.year())?;
+        // 3 天连续确实存在，但它不是「当前」
+        assert_eq!(report.longest_streak, 3);
+        assert_eq!(report.current_streak, 0);
+        Ok(())
+    }
+
+    /// 最后一次活跃是今天时，当前连续才算数。
+    #[test]
+    fn year_in_review_counts_current_streak_up_to_today() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let today = Local::now().date_naive();
+        {
+            let conn = lock_conn!(db.conn);
+            insert_log(
+                &conn,
+                "today",
+                "mcode",
+                "MiniMax-M3",
+                10,
+                0,
+                0,
+                ts_on(today),
+            )?;
+        }
+        let report = db.get_year_in_review(today.year())?;
+        assert_eq!(report.current_streak, 1);
         Ok(())
     }
 
